@@ -1,15 +1,17 @@
 // IdentityAuth: sign-in against the Along the Fox identity service (Better Auth) from a native
 // app. Copy this file into the app (it's shared by Rehoboth, Plumbline and the agent app).
 //
-// Flow: sendCode(phone) → verify(phone, code) returns a session token (keep it in the Keychain,
-// one per account) → token(for: session) returns a 15-minute JWT for the app's own API, cached
-// until a minute before it expires. Sign in with Apple works for people who linked Apple after a
-// phone sign-in (linkApple). Foundation only.
+// Flow: sendCode(phone) → verify(phone, code), or sendEmailCode(email) → verifyEmail(email, code),
+// returns a session token (keep it in the Keychain, one per account) → token(for: session) returns
+// a 15-minute JWT for the app's own API, cached until a minute before it expires. Sign in with Apple
+// and passkeys work for people who added them after a code sign-in (linkApple, IdentityPasskeys).
+// Foundation only; the passkey sheet lives in IdentityPasskeys.swift.
 
 import Foundation
 
 public enum IdentityError: Error, LocalizedError, Equatable {
     case invalidPhone
+    case invalidEmail
     case wrongCode          // wrong, expired or used up; also what an unknown phone gets
     case tooManyAttempts
     case rateLimited
@@ -20,6 +22,7 @@ public enum IdentityError: Error, LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .invalidPhone: return "Enter a 10-digit mobile number."
+        case .invalidEmail: return "That email doesn't look right."
         case .wrongCode: return "That code didn't work. Check it, or send a new one."
         case .tooManyAttempts: return "Too many tries with that code. Send a new one."
         case .rateLimited: return "Too many tries. Wait a minute and try again."
@@ -63,6 +66,108 @@ public actor IdentityAuth {
         let (_, headers) = try await post("api/auth/phone-number/verify", ["phoneNumber": p, "code": code], bearer: nil)
         guard let token = headers["set-auth-token"], !token.isEmpty else { throw IdentityError.server(500, "No session came back.") }
         return token
+    }
+
+    /// Emails a sign-in code. Answers the same for unknown emails (they just never get one).
+    public func sendEmailCode(email: String) async throws {
+        guard let e = Self.email(email) else { throw IdentityError.invalidEmail }
+        _ = try await post("api/auth/email-otp/send-verification-otp", ["email": e, "type": "sign-in"], bearer: nil)
+    }
+
+    /// Checks an emailed code; returns the session token.
+    public func verifyEmail(email: String, code: String) async throws -> String {
+        guard let e = Self.email(email) else { throw IdentityError.invalidEmail }
+        let (_, headers) = try await post("api/auth/sign-in/email-otp", ["email": e, "otp": code], bearer: nil)
+        guard let token = headers["set-auth-token"], !token.isEmpty else { throw IdentityError.server(500, "No session came back.") }
+        return token
+    }
+
+    /// A trimmed, lowercased email, or nil.
+    public static func email(_ raw: String) -> String? {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard t.count <= 200, let at = t.firstIndex(of: "@"), at != t.startIndex,
+              t[t.index(after: at)...].contains("."), !t.contains(" ") else { return nil }
+        return t
+    }
+
+    // MARK: Passkeys (the system sheet is in IdentityPasskeys.swift)
+
+    public struct PasskeyChallenge: Sendable {
+        public let challenge: Data
+        public let rpID: String
+        public let userID: Data?   // registration only
+        public let userName: String?
+    }
+
+    /// Options for signing in with a passkey (no session needed). The challenge rides in a cookie
+    /// this URLSession keeps until finishPasskeySignIn.
+    public func passkeySignInOptions() async throws -> PasskeyChallenge {
+        let data = try await get("api/auth/passkey/generate-authenticate-options", bearer: nil)
+        struct O: Decodable { let challenge: String; let rpId: String? }
+        let o = try JSONDecoder().decode(O.self, from: data)
+        guard let c = Self.b64url(o.challenge) else { throw IdentityError.server(500, "Bad passkey challenge.") }
+        return PasskeyChallenge(challenge: c, rpID: o.rpId ?? baseURL.host ?? "", userID: nil, userName: nil)
+    }
+
+    /// Sends the passkey assertion; returns the session token.
+    public func finishPasskeySignIn(credentialID: Data, clientDataJSON: Data, authenticatorData: Data,
+                                    signature: Data, userID: Data?) async throws -> String {
+        var inner: [String: String] = [
+            "clientDataJSON": Self.b64url(clientDataJSON), "authenticatorData": Self.b64url(authenticatorData),
+            "signature": Self.b64url(signature),
+        ]
+        if let userID { inner["userHandle"] = Self.b64url(userID) }
+        let id = Self.b64url(credentialID)
+        let body: [String: Any] = ["response": ["id": id, "rawId": id, "type": "public-key", "response": inner,
+                                                "clientExtensionResults": [String: String](), "authenticatorAttachment": "platform"]]
+        do {
+            let (_, headers) = try await post("api/auth/passkey/verify-authentication", body, bearer: nil)
+            guard let token = headers["set-auth-token"], !token.isEmpty else { throw IdentityError.noAccount }
+            return token
+        } catch IdentityError.server(let status, _) where status == 400 || status == 401 {
+            throw IdentityError.noAccount
+        }
+    }
+
+    /// Options for adding a passkey to the signed-in account.
+    public func passkeyRegistrationOptions(session token: String) async throws -> PasskeyChallenge {
+        let data = try await get("api/auth/passkey/generate-register-options?authenticatorAttachment=platform", bearer: token)
+        struct O: Decodable {
+            struct RP: Decodable { let id: String? }
+            struct U: Decodable { let id: String; let name: String }
+            let challenge: String; let rp: RP; let user: U
+        }
+        let o = try JSONDecoder().decode(O.self, from: data)
+        guard let c = Self.b64url(o.challenge), let uid = Self.b64url(o.user.id) else {
+            throw IdentityError.server(500, "Bad passkey options.")
+        }
+        return PasskeyChallenge(challenge: c, rpID: o.rp.id ?? baseURL.host ?? "", userID: uid, userName: o.user.name)
+    }
+
+    /// Saves the new passkey on the account.
+    public func finishPasskeyRegistration(session token: String, credentialID: Data, clientDataJSON: Data,
+                                          attestationObject: Data, name: String) async throws {
+        let id = Self.b64url(credentialID)
+        let body: [String: Any] = [
+            "name": name,
+            "response": ["id": id, "rawId": id, "type": "public-key",
+                         "response": ["clientDataJSON": Self.b64url(clientDataJSON),
+                                      "attestationObject": Self.b64url(attestationObject),
+                                      "transports": ["internal", "hybrid"]],
+                         "clientExtensionResults": [String: String](), "authenticatorAttachment": "platform"],
+        ]
+        _ = try await post("api/auth/passkey/verify-registration", body, bearer: token)
+    }
+
+    static func b64url(_ d: Data) -> String {
+        d.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func b64url(_ s: String) -> Data? {
+        var b = s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while b.count % 4 != 0 { b += "=" }
+        return Data(base64Encoded: b)
     }
 
     /// Signs in with Apple's identity token (from ASAuthorizationAppleIDCredential) for an account
@@ -117,6 +222,15 @@ public actor IdentityAuth {
     }
 
     // MARK: - Plumbing
+
+    private func get(_ path: String, bearer: String?) async throws -> Data {
+        guard let url = URL(string: path, relativeTo: baseURL) else { throw IdentityError.server(0, "Bad address.") }
+        var req = URLRequest(url: url)
+        if let bearer { req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
+        let (data, resp) = try await session.data(for: req)
+        try Self.check((resp as? HTTPURLResponse)?.statusCode ?? 0, data)
+        return data
+    }
 
     private func post(_ path: String, _ body: Any, bearer: String?) async throws -> (Data, [String: String]) {
         var req = URLRequest(url: baseURL.appendingPathComponent(path))

@@ -3,6 +3,7 @@ import { getMigrations } from "better-auth/db/migration";
 import { createAuth } from "./auth.js";
 import { createPool, extraSQL } from "./db.js";
 import { loadEnv } from "./env.js";
+import { LogMailer } from "./mail.js";
 import { LogTexter } from "./sms.js";
 
 export async function migrate(pool: import("pg").Pool, auth: ReturnType<typeof createAuth>) {
@@ -17,7 +18,7 @@ export async function migrate(pool: import("pg").Pool, auth: ReturnType<typeof c
 if (import.meta.url === `file://${process.argv[1]}`) {
   const env = loadEnv();
   const pool = createPool(env.databaseUrl);
-  await migrate(pool, createAuth(env, pool, new LogTexter()));
+  await migrate(pool, createAuth(env, pool, new LogTexter(), new LogMailer()));
   await pool.end();
   console.log("identity: migrated");
 }

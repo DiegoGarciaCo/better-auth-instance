@@ -5,6 +5,7 @@ import pg from "pg";
 import { createApp } from "../src/app.js";
 import type { Env } from "../src/env.js";
 import { migrate } from "../src/migrate.js";
+import { MailRecorder } from "../src/mail.js";
 import { Recorder } from "../src/sms.js";
 
 // Runs against a throwaway database: IDENTITY_TEST_DATABASE_URL (dropped and recreated).
@@ -34,11 +35,19 @@ const env: Env = {
   reviewCode: "246810",
   devCode: "",
   appleClientIds: [],
+  smtpHost: "",
+  smtpPort: 587,
+  smtpUser: "",
+  smtpPass: "",
+  mailFrom: "",
+  appleAppIds: ["ABCDE12345.com.alongthefox.rehoboth"],
+  passkeyOrigins: [base],
 };
 
 let ip = 0; // each request from its own address, so the per-IP limit doesn't trip the tests
 let pool: pg.Pool;
 let texter: Recorder;
+let mail: MailRecorder;
 let app: ReturnType<typeof createApp>["app"];
 
 before(async () => {
@@ -49,7 +58,8 @@ before(async () => {
   await admin.end();
   pool = new pg.Pool({ connectionString: env.databaseUrl });
   texter = new Recorder();
-  const built = createApp(env, pool, texter);
+  mail = new MailRecorder();
+  const built = createApp(env, pool, texter, mail);
   app = built.app;
   await migrate(pool, built.auth);
   await migrate(pool, built.auth); // twice: idempotent
@@ -236,4 +246,82 @@ test("people can't create accounts or teams themselves", async () => {
   const session = await signIn("+16305550120");
   const o = await call("POST", "/api/auth/organization/create", { name: "Mine", slug: "mine" }, session);
   assert.ok(o.status >= 400, `create team: ${o.status}`);
+});
+
+test("sign in with an emailed code; unknown and placeholder emails get nothing", async () => {
+  const u = await call("POST", "/internal/users", { phone: "+16305550130", name: "Maya Ortiz", email: "Maya@Example.com" }, keys.rehoboth);
+  assert.equal(u.json.user.email, "maya@example.com");
+  assert.equal(u.json.user.email_verified, false);
+  assert.equal((await call("POST", "/api/auth/email-otp/send-verification-otp", { email: "maya@example.com", type: "sign-in" })).status, 200);
+  const code = mail.codeFor("maya@example.com");
+  assert.ok(code, "a code was emailed");
+  assert.match(mail.sent.at(-1)!.subject, /is your Along the Fox sign-in code/);
+  const v = await call("POST", "/api/auth/sign-in/email-otp", { email: "maya@example.com", otp: code });
+  assert.equal(v.status, 200, JSON.stringify(v.json));
+  const session = v.headers.get("set-auth-token")!;
+  const claims = await verifyJWT((await call("GET", "/api/auth/token", undefined, session)).json.token);
+  assert.equal(claims.email, "maya@example.com");
+  assert.equal(claims.email_verified, true);
+  assert.equal(claims.phone, "+16305550130");
+
+  const before = mail.sent.length;
+  const s = await call("POST", "/api/auth/email-otp/send-verification-otp", { email: "nobody@example.com", type: "sign-in" });
+  assert.equal(s.status, 200, "same answer as a known email");
+  assert.equal(mail.sent.length, before, "nothing sent to an unknown email");
+  const nv = await call("POST", "/api/auth/sign-in/email-otp", { email: "nobody@example.com", otp: "123456" });
+  assert.ok(nv.status >= 400, "no sign-up by email");
+  await call("POST", "/api/auth/email-otp/send-verification-otp", { email: "p16305550101@phone.alongthefox.invalid", type: "sign-in" });
+  assert.equal(mail.sent.length, before, "placeholder addresses never get mail");
+});
+
+test("an app's own web page sends and checks codes through the internal API", async () => {
+  const u = await call("POST", "/internal/users", { phone: "+16305550140", name: "Web Person", email: "web@example.com" }, keys.rehoboth);
+  assert.equal((await call("POST", "/internal/codes", { phone: "+16305550140" })).status, 401, "needs an app key");
+  assert.equal((await call("POST", "/internal/codes", {}, keys.rehoboth)).status, 400);
+  assert.equal((await call("POST", "/internal/codes", { phone: "+16305550140" }, keys.rehoboth)).status, 202);
+  const code = texter.codeFor("+16305550140")!;
+  const bad = await call("POST", "/internal/codes/verify", { phone: "+16305550140", code: code === "000000" ? "111111" : "000000" }, keys.rehoboth);
+  assert.equal(bad.status, 400);
+  const ok = await call("POST", "/internal/codes/verify", { phone: "+16305550140", code }, keys.rehoboth);
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.equal(ok.json.user.id, u.json.user.id);
+  assert.equal(ok.json.user.phone_verified, true);
+  const sessions = await pool.query(`SELECT 1 FROM session WHERE "userId" = $1`, [u.json.user.id]);
+  assert.equal(sessions.rowCount, 0, "no identity session is left behind");
+
+  assert.equal((await call("POST", "/internal/codes", { email: "web@example.com" }, keys.rehoboth)).status, 202);
+  const ecode = mail.codeFor("web@example.com")!;
+  const eok = await call("POST", "/internal/codes/verify", { email: "WEB@example.com", code: ecode }, keys.rehoboth);
+  assert.equal(eok.status, 200, JSON.stringify(eok.json));
+  assert.equal(eok.json.user.email_verified, true);
+  assert.equal((await pool.query(`SELECT 1 FROM session WHERE "userId" = $1`, [u.json.user.id])).rowCount, 0);
+
+  // Unknown people: accepted, nothing sent, nothing verifies.
+  const n = texter.sent.length;
+  assert.equal((await call("POST", "/internal/codes", { phone: "+16305550149" }, keys.rehoboth)).status, 202);
+  assert.equal(texter.sent.length, n);
+  assert.equal((await call("POST", "/internal/codes/verify", { phone: "+16305550149", code: "123456" }, keys.rehoboth)).status, 400);
+});
+
+test("passkeys: the iPhone apps' domain file, options for signed-in people, sign-in options for anyone", async () => {
+  const aasa = await call("GET", "/.well-known/apple-app-site-association");
+  assert.equal(aasa.status, 200);
+  assert.deepEqual(aasa.json, { webcredentials: { apps: ["ABCDE12345.com.alongthefox.rehoboth"] } });
+
+  assert.equal((await call("GET", "/api/auth/passkey/generate-register-options")).status, 401, "adding a passkey needs a session");
+  const session = await signIn("+16305550140");
+  const reg = await call("GET", "/api/auth/passkey/generate-register-options", undefined, session);
+  assert.equal(reg.status, 200, JSON.stringify(reg.json));
+  assert.equal(reg.json.rp.id, "identity.test");
+  assert.equal(reg.json.rp.name, "Along the Fox");
+  assert.ok(reg.json.challenge);
+  assert.ok(reg.headers.get("set-cookie")?.includes("passkey"), "the challenge rides in a signed cookie");
+
+  const auth = await call("GET", "/api/auth/passkey/generate-authenticate-options");
+  assert.equal(auth.status, 200, JSON.stringify(auth.json));
+  assert.equal(auth.json.rpId, "identity.test");
+  const v = await call("POST", "/api/auth/passkey/verify-authentication", {
+    response: { id: "nope", rawId: "nope", type: "public-key", response: { clientDataJSON: "", authenticatorData: "", signature: "" }, clientExtensionResults: {} },
+  });
+  assert.ok(v.status >= 400, "a made-up passkey doesn't sign in");
 });

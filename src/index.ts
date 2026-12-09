@@ -3,6 +3,7 @@ import { createApp } from "./app.js";
 import { createPool } from "./db.js";
 import { loadEnv } from "./env.js";
 import { migrate } from "./migrate.js";
+import { LogMailer, NoMailer, SMTPMailer } from "./mail.js";
 import { LogTexter, NoTexter, Twilio } from "./sms.js";
 
 const env = loadEnv();
@@ -13,7 +14,13 @@ const texter = env.twilioSid
     ? new NoTexter()
     : new LogTexter();
 if (!env.twilioSid) console.warn(env.production ? "identity: Twilio isn't set; sign-in codes can't be texted" : "identity: codes are logged, not texted");
-const { app, auth } = createApp(env, pool, texter);
+const mailer = env.smtpHost
+  ? new SMTPMailer(env.smtpHost, env.smtpPort, env.smtpUser, env.smtpPass, env.mailFrom)
+  : env.production
+    ? new NoMailer()
+    : new LogMailer();
+if (!env.smtpHost) console.warn(env.production ? "identity: MAIL_FROM isn't set; sign-in codes can't be emailed" : "identity: emails are logged, not sent");
+const { app, auth } = createApp(env, pool, texter, mailer);
 
 // Tables are created or updated on start (Better Auth's migration is additive).
 await migrate(pool, auth);

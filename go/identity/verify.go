@@ -50,6 +50,7 @@ type Claims struct {
 	Phone         string   `json:"phone"`
 	PhoneVerified bool     `json:"phone_verified"`
 	Email         *string  `json:"email"`
+	EmailVerified bool     `json:"email_verified"`
 	Teams         []Team   `json:"teams"`
 }
 

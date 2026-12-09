@@ -26,6 +26,7 @@ type User struct {
 	Phone         *string   `json:"phone"`
 	PhoneVerified bool      `json:"phone_verified"`
 	Email         *string   `json:"email"`
+	EmailVerified bool      `json:"email_verified"`
 	CreatedAt     time.Time `json:"created_at"`
 }
 
@@ -184,4 +185,37 @@ func (c *Client) SetMember(ctx context.Context, teamID, userID, role string) err
 // RemoveMember takes the person off the team.
 func (c *Client) RemoveMember(ctx context.Context, teamID, userID string) error {
 	return c.do(ctx, http.MethodDelete, "/teams/"+url.PathEscape(teamID)+"/members/"+url.PathEscape(userID), nil, nil)
+}
+
+// ErrBadCode: the code was wrong, expired or used up (or nobody has that phone/email).
+var ErrBadCode = errors.New("identity: that code didn't work")
+
+// CodeTo is where a code goes: a phone (texted) or an email.
+type CodeTo struct {
+	Phone string `json:"phone,omitempty"`
+	Email string `json:"email,omitempty"`
+}
+
+// SendCode asks the service to text or email a sign-in code to a person it knows (for an app's own
+// web pages; phones use the public sign-in). Unknown people get nothing, same answer.
+func (c *Client) SendCode(ctx context.Context, to CodeTo) error {
+	return c.do(ctx, http.MethodPost, "/internal/codes", to, nil)
+}
+
+// VerifyCode checks a code and returns the person (their phone or email now counts as verified).
+// No identity session is made: the app's page keeps its own.
+func (c *Client) VerifyCode(ctx context.Context, to CodeTo, code string) (User, error) {
+	var out struct {
+		User User `json:"user"`
+	}
+	body := struct {
+		CodeTo
+		Code string `json:"code"`
+	}{to, code}
+	err := c.do(ctx, http.MethodPost, "/internal/codes/verify", body, &out)
+	var ae *APIError
+	if errors.As(err, &ae) && ae.Status == http.StatusBadRequest {
+		return User{}, ErrBadCode
+	}
+	return out.User, err
 }

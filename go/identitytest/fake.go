@@ -25,6 +25,7 @@ type user struct {
 	Phone         string
 	PhoneVerified bool
 	Email         string
+	EmailVerified bool
 	CreatedAt     time.Time
 	Apps          map[string]bool
 }
@@ -38,10 +39,11 @@ type Server struct {
 	kid  string
 
 	mu      sync.Mutex
-	users   map[string]*user  // id → user
+	users   map[string]*user     // id → user
 	teams   map[string][2]string // id → slug, name
 	members []member
 	revoked map[string]int
+	codes   map[string]string // phone or email → the last code sent
 	n       int
 	Now     func() time.Time
 }
@@ -49,7 +51,7 @@ type Server struct {
 // New starts the fake. Close it with t.Cleanup(s.Close).
 func New() *Server {
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	s := &Server{priv: priv, kid: "test-key-1", users: map[string]*user{}, teams: map[string][2]string{}, revoked: map[string]int{}}
+	s := &Server{priv: priv, kid: "test-key-1", users: map[string]*user{}, teams: map[string][2]string{}, revoked: map[string]int{}, codes: map[string]string{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	return s
 }
@@ -102,6 +104,44 @@ func (s *Server) UserID(phone string) string {
 	return ""
 }
 
+// CodeFor is the last code sent to a phone or email through the internal API ("" = none sent).
+func (s *Server) CodeFor(target string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.codes[strings.ToLower(target)]
+}
+
+// UserIDByEmail returns the id for an email ("" when nobody has it).
+func (s *Server) UserIDByEmail(email string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u := s.byEmailLocked(email); u != nil {
+		return u.ID
+	}
+	return ""
+}
+
+func (s *Server) byEmailLocked(email string) *user {
+	for _, u := range s.users {
+		if u.Email != "" && strings.EqualFold(u.Email, email) {
+			return u
+		}
+	}
+	return nil
+}
+
+// SignInEmail is SignIn for someone who used an emailed code.
+func (s *Server) SignInEmail(email string) string {
+	id := s.UserIDByEmail(email)
+	if id == "" {
+		panic("identitytest: no account for " + email)
+	}
+	s.mu.Lock()
+	s.users[id].EmailVerified = true
+	s.mu.Unlock()
+	return s.Token(id, 15*time.Minute)
+}
+
 // Revoked counts the times a person was signed out everywhere.
 func (s *Server) Revoked(id string) int {
 	s.mu.Lock()
@@ -148,6 +188,7 @@ func (s *Server) Token(id string, ttl time.Duration) string {
 	claims := map[string]any{
 		"sub": id, "iss": s.URL, "aud": s.URL, "iat": now.Unix(), "exp": now.Add(ttl).Unix(),
 		"name": u.Name, "phone": u.Phone, "phone_verified": u.PhoneVerified, "teams": teams, "email": nil,
+		"email_verified": u.EmailVerified,
 	}
 	if u.Email != "" {
 		claims["email"] = u.Email
@@ -172,7 +213,8 @@ func (s *Server) sign(claims map[string]any) string {
 }
 
 func (s *Server) userJSON(u *user) map[string]any {
-	out := map[string]any{"id": u.ID, "name": u.Name, "phone": u.Phone, "phone_verified": u.PhoneVerified, "email": nil, "created_at": u.CreatedAt}
+	out := map[string]any{"id": u.ID, "name": u.Name, "phone": u.Phone, "phone_verified": u.PhoneVerified, "email": nil,
+		"email_verified": u.EmailVerified, "created_at": u.CreatedAt}
 	if u.Email != "" {
 		out["email"] = u.Email
 	}
@@ -210,7 +252,44 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	str := func(k string) string { v, _ := body[k].(string); return v }
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	target := func() (*user, string) {
+		if p := normalize(str("phone")); p != "" {
+			for _, u := range s.users {
+				if u.Phone == p {
+					return u, p
+				}
+			}
+			return nil, p
+		}
+		e := strings.ToLower(strings.TrimSpace(str("email")))
+		return s.byEmailLocked(e), e
+	}
 	switch {
+	case parts[0] == "codes" && len(parts) == 1 && r.Method == http.MethodPost:
+		u, t := target()
+		if t == "" {
+			write(w, 400, map[string]string{"error": "a mobile number or an email is required"})
+			return
+		}
+		if u != nil {
+			s.n++
+			s.codes[t] = fmt.Sprintf("%06d", 100000+s.n*7919%900000)
+		}
+		write(w, 202, map[string]bool{"sent": true})
+	case parts[0] == "codes" && len(parts) == 2 && parts[1] == "verify":
+		u, t := target()
+		if u == nil || t == "" || s.codes[t] == "" || s.codes[t] != str("code") {
+			write(w, 400, map[string]string{"error": "that code didn't work"})
+			return
+		}
+		delete(s.codes, t)
+		if strings.HasPrefix(t, "+") {
+			u.PhoneVerified = true
+		} else {
+			u.EmailVerified = true
+		}
+		u.Apps[app] = true
+		write(w, 200, map[string]any{"user": s.userJSON(u)})
 	case parts[0] == "users" && len(parts) == 1 && r.Method == http.MethodPost:
 		phone := normalize(str("phone"))
 		if phone == "" {

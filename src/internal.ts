@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import type { Pool } from "pg";
 import { placeholderDomain, placeholderEmail, teamRoles, teamsOf, type Auth } from "./auth.js";
 import type { Env } from "./env.js";
+import type { Mailer } from "./mail.js";
 import { e164 } from "./sms.js";
 
 /**
@@ -17,6 +18,7 @@ interface UserRow {
   id: string;
   name: string;
   email: string;
+  emailVerified: boolean | null;
   phoneNumber: string | null;
   phoneNumberVerified: boolean | null;
   createdAt: Date;
@@ -29,11 +31,12 @@ export function userJSON(u: UserRow) {
     phone: u.phoneNumber,
     phone_verified: Boolean(u.phoneNumberVerified),
     email: u.email.endsWith("@" + placeholderDomain) ? null : u.email,
+    email_verified: !u.email.endsWith("@" + placeholderDomain) && Boolean(u.emailVerified),
     created_at: u.createdAt,
   };
 }
 
-const userCols = `id, name, email, "phoneNumber", "phoneNumberVerified", "createdAt"`;
+const userCols = `id, name, email, "emailVerified", "phoneNumber", "phoneNumberVerified", "createdAt"`;
 
 function sameKey(a: string, b: string): boolean {
   const x = Buffer.from(a);
@@ -45,7 +48,7 @@ function validEmail(s: string | undefined | null): s is string {
   return !!s && s.length <= 200 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
 }
 
-export function internalRoutes(env: Env, pool: Pool, auth: Auth) {
+export function internalRoutes(env: Env, pool: Pool, auth: Auth, _mailer?: Mailer) {
   const r = new Hono<Vars>();
 
   r.use("*", async (c, next) => {
@@ -174,6 +177,53 @@ export function internalRoutes(env: Env, pool: Pool, auth: Auth) {
     if (await findUser(id)) await ctx.internalAdapter.deleteUser(id);
     await pool.query(`DELETE FROM member WHERE "userId" = $1`, [id]);
     return c.json({ deleted: true });
+  });
+
+  // ── Codes for the apps' own web pages ─────────────────────────────────────
+  // A server-rendered page (Rehoboth's sign-up page) can't hold a Better Auth session in the
+  // browser, so its server asks for the code and checks it here. Same rules as the phone: only
+  // people an app created get a code, and the hourly limit applies.
+
+  const codeTarget = (b: { phone?: string; email?: string }) => {
+    const phone = b.phone ? e164(b.phone) : "";
+    if (phone) return { phone };
+    if (validEmail(b.email)) return { email: b.email.toLowerCase() };
+    return null;
+  };
+
+  r.post("/codes", async (c) => {
+    const b = await c.req.json<{ phone?: string; email?: string }>().catch(() => ({}) as Record<string, string>);
+    const t = codeTarget(b);
+    if (!t) return c.json({ error: "a mobile number or an email is required" }, 400);
+    if (t.phone) await auth.api.sendPhoneNumberOTP({ body: { phoneNumber: t.phone } });
+    else await auth.api.sendVerificationOTP({ body: { email: t.email!, type: "sign-in" } });
+    return c.json({ sent: true }, 202);
+  });
+
+  // Checks a code; on success the person's phone/email counts as verified. No session is made.
+  r.post("/codes/verify", async (c) => {
+    const b = await c.req.json<{ phone?: string; email?: string; code?: string }>().catch(() => ({}) as Record<string, string>);
+    const t = codeTarget(b);
+    const code = String(b.code ?? "").replace(/\D/g, "");
+    if (!t || code.length !== 6) return c.json({ error: "a code and a mobile number or email are required" }, 400);
+    try {
+      if (t.phone) {
+        await auth.api.verifyPhoneNumber({ body: { phoneNumber: t.phone, code, disableSession: true } });
+        const u = (await pool.query<UserRow>(`SELECT ${userCols} FROM "user" WHERE "phoneNumber" = $1`, [t.phone])).rows[0];
+        if (!u) return c.json({ error: "that code didn't work" }, 400);
+        await link(u.id, c.get("app"));
+        return c.json({ user: userJSON(u), via: "phone" });
+      }
+      const res = await auth.api.signInEmailOTP({ body: { email: t.email!, otp: code } });
+      const ctx = await auth.$context;
+      if (res?.token) await ctx.internalAdapter.deleteSession(res.token); // the page keeps its own session
+      const u = (await pool.query<UserRow>(`SELECT ${userCols} FROM "user" WHERE lower(email) = $1`, [t.email])).rows[0];
+      if (!u) return c.json({ error: "that code didn't work" }, 400);
+      await link(u.id, c.get("app"));
+      return c.json({ user: userJSON(u), via: "email" });
+    } catch {
+      return c.json({ error: "that code didn't work" }, 400);
+    }
   });
 
   // ── Teams (Better Auth organizations) ──────────────────────────────────────

@@ -48,6 +48,16 @@ export interface Env {
   devCode: string;
   // Sign in with Apple: the apps' bundle ids (the audience of Apple's identity tokens).
   appleClientIds: string[];
+  // Emailed codes (SMTP; Amazon SES works). Unset = codes are logged (refused in production).
+  smtpHost: string;
+  smtpPort: number;
+  smtpUser: string;
+  smtpPass: string;
+  mailFrom: string;
+  // Passkeys: the iPhone apps allowed to use this domain's passkeys ("TEAMID.bundle.id"),
+  // published at /.well-known/apple-app-site-association. The passkey domain is BETTER_AUTH_URL's host.
+  appleAppIds: string[];
+  passkeyOrigins: string[];
 }
 
 export function loadEnv(): Env {
@@ -70,11 +80,23 @@ export function loadEnv(): Env {
     reviewCode: process.env.REVIEW_CODE ?? "",
     devCode: process.env.DEV_SIGNIN_CODE ?? "",
     appleClientIds: list("APPLE_CLIENT_IDS"),
+    smtpHost: process.env.SMTP_HOST ?? "",
+    smtpPort: Number(process.env.SMTP_PORT ?? 587),
+    smtpUser: process.env.SMTP_USER ?? "",
+    smtpPass: process.env.SMTP_PASS ?? "",
+    mailFrom: process.env.MAIL_FROM ?? "",
+    appleAppIds: list("APPLE_APP_IDS"),
+    passkeyOrigins: [],
   };
+  // Passkeys made on the iPhone (associated domain) and in browsers on this site both report this origin.
+  e.passkeyOrigins = [e.baseUrl.replace(/\/$/, ""), ...list("PASSKEY_ORIGINS")];
   if (e.secret.length < 32) throw new Error("BETTER_AUTH_SECRET must be at least 32 characters");
   if (e.production && e.devCode) throw new Error("DEV_SIGNIN_CODE is refused in production");
   if ((e.reviewPhones.length > 0) !== (e.reviewCode !== "")) throw new Error("set REVIEW_PHONES and REVIEW_CODE together");
   if (e.reviewCode && !/^\d{6}$/.test(e.reviewCode)) throw new Error("REVIEW_CODE is 6 digits");
   if (e.devCode && !/^\d{6}$/.test(e.devCode)) throw new Error("DEV_SIGNIN_CODE is 6 digits");
+  if (e.mailFrom && !e.smtpHost) throw new Error("MAIL_FROM needs SMTP_HOST");
+  if (!e.mailFrom) e.smtpHost = ""; // no sender address = emailed codes off
+  for (const id of e.appleAppIds) if (!/^[A-Z0-9]{10}\.[A-Za-z0-9.-]+$/.test(id)) throw new Error(`APPLE_APP_IDS: ${id} isn't TEAMID.bundle.id`);
   return e;
 }
