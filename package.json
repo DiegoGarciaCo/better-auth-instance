@@ -1,0 +1,26 @@
+{
+  "name": "atf-identity",
+  "private": true,
+  "type": "module",
+  "description": "Along the Fox identity: one sign-in for the real estate apps (Better Auth).",
+  "scripts": {
+    "dev": "tsx watch --env-file-if-exists=.env src/index.ts",
+    "start": "node --env-file-if-exists=.env --import tsx src/index.ts",
+    "migrate": "node --env-file-if-exists=.env --import tsx src/migrate.ts",
+    "test": "node --import tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "1.14.4",
+    "better-auth": "1.7.14",
+    "hono": "4.13.14",
+    "pg": "8.16.3"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.30",
+    "@types/pg": "8.15.4",
+    "auth": "1.7.14",
+    "tsx": "4.20.3",
+    "typescript": "5.8.3"
+  }
+}

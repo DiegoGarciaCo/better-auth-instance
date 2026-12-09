@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import { createPublicKey, verify as edVerify } from "node:crypto";
+import { after, before, test } from "node:test";
+import pg from "pg";
+import { createApp } from "../src/app.js";
+import type { Env } from "../src/env.js";
+import { migrate } from "../src/migrate.js";
+import { Recorder } from "../src/sms.js";
+
+// Runs against a throwaway database: IDENTITY_TEST_DATABASE_URL (dropped and recreated).
+const adminUrl = process.env.IDENTITY_TEST_ADMIN_URL ?? "postgres://postgres@localhost:5434/postgres?host=/tmp";
+const dbName = "identity_test";
+const base = "http://identity.test";
+const keys = { rea: "rea-key-000000000000000000000000", rehoboth: "rehoboth-key-00000000000000000000" };
+
+const env: Env = {
+  databaseUrl: adminUrl.replace("/postgres?", `/${dbName}?`),
+  secret: "x".repeat(40),
+  baseUrl: base,
+  port: 0,
+  production: false,
+  trustedOrigins: [],
+  serviceKeys: new Map([
+    [keys.rea, "rea"],
+    [keys.rehoboth, "rehoboth"],
+  ]),
+  twilioSid: "",
+  twilioToken: "",
+  twilioFrom: "",
+  twilioApiUrl: "",
+  codesPerHour: 3,
+  appName: "Along the Fox",
+  reviewPhones: ["+18475550199"],
+  reviewCode: "246810",
+  devCode: "",
+  appleClientIds: [],
+};
+
+let ip = 0; // each request from its own address, so the per-IP limit doesn't trip the tests
+let pool: pg.Pool;
+let texter: Recorder;
+let app: ReturnType<typeof createApp>["app"];
+
+before(async () => {
+  const admin = new pg.Client({ connectionString: adminUrl });
+  await admin.connect();
+  await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+  await admin.query(`CREATE DATABASE ${dbName}`);
+  await admin.end();
+  pool = new pg.Pool({ connectionString: env.databaseUrl });
+  texter = new Recorder();
+  const built = createApp(env, pool, texter);
+  app = built.app;
+  await migrate(pool, built.auth);
+  await migrate(pool, built.auth); // twice: idempotent
+});
+
+after(async () => {
+  await pool.end();
+});
+
+async function call(method: string, path: string, body?: unknown, auth?: string) {
+  const headers: Record<string, string> = { "x-real-ip": `10.0.${Math.floor(ip / 250)}.${ip++ % 250 + 1}` };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  if (auth) headers.authorization = `Bearer ${auth}`;
+  const res = await app.fetch(new Request(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }));
+  const text = await res.text();
+  let json: any = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = text;
+  }
+  return { status: res.status, json, headers: res.headers };
+}
+
+async function signIn(phone: string): Promise<string> {
+  const s = await call("POST", "/api/auth/phone-number/send-otp", { phoneNumber: phone });
+  assert.equal(s.status, 200, JSON.stringify(s.json));
+  const code = texter.codeFor(phone);
+  assert.ok(code, "a code was texted");
+  const v = await call("POST", "/api/auth/phone-number/verify", { phoneNumber: phone, code });
+  assert.equal(v.status, 200, JSON.stringify(v.json));
+  assert.ok(v.json.token);
+  // The app keeps the signed form from the header (token.signature), as the bearer plugin expects.
+  const signed = v.headers.get("set-auth-token")!;
+  assert.ok(signed.startsWith(v.json.token + "."));
+  return signed;
+}
+
+function decode(part: string) {
+  return JSON.parse(Buffer.from(part, "base64url").toString());
+}
+
+async function verifyJWT(token: string) {
+  const [h, p, s] = token.split(".");
+  const header = decode(h);
+  assert.equal(header.alg, "EdDSA");
+  const jwks = await call("GET", "/api/auth/jwks");
+  const jwk = jwks.json.keys.find((k: { kid: string }) => k.kid === header.kid);
+  assert.ok(jwk, "signing key published");
+  const ok = edVerify(null, Buffer.from(`${h}.${p}`), createPublicKey({ key: jwk, format: "jwk" }), Buffer.from(s, "base64url"));
+  assert.ok(ok, "signature verifies");
+  return decode(p);
+}
+
+const jane = "+16305550101";
+const ola = "+16305550102";
+
+test("internal API needs an app key", async () => {
+  assert.equal((await call("POST", "/internal/users", { phone: jane })).status, 401);
+  assert.equal((await call("POST", "/internal/users", { phone: jane }, "nope")).status, 401);
+});
+
+test("apps create people; a phone is one person across apps", async () => {
+  const a = await call("POST", "/internal/users", { phone: "(630) 555-0101", name: "Jane Smith", email: "jane@example.com" }, keys.rea);
+  assert.equal(a.status, 201);
+  assert.equal(a.json.created, true);
+  assert.equal(a.json.user.phone, jane);
+  assert.equal(a.json.user.email, "jane@example.com");
+  assert.equal(a.json.user.phone_verified, false);
+  const b = await call("POST", "/internal/users", { phone: jane, name: "Jane S." }, keys.rehoboth);
+  assert.equal(b.json.created, false);
+  assert.equal(b.json.user.id, a.json.user.id);
+  assert.equal(b.json.user.name, "Jane Smith", "another app doesn't rename them");
+  const g = await call("GET", `/internal/users/${a.json.user.id}`, undefined, keys.rea);
+  assert.deepEqual(g.json.apps, ["rea", "rehoboth"]);
+  assert.equal((await call("POST", "/internal/users", { phone: "12" }, keys.rea)).status, 400);
+  const c = await call("POST", "/internal/users", { phone: ola, name: "Ola Nowak" }, keys.rehoboth);
+  assert.equal(c.json.user.email, null, "placeholder emails never leave the service");
+});
+
+test("unknown phones get no text and can't sign in", async () => {
+  const before = texter.sent.length;
+  const s = await call("POST", "/api/auth/phone-number/send-otp", { phoneNumber: "+16305550188" });
+  assert.equal(s.status, 200, "same answer as a known phone");
+  assert.equal(texter.sent.length, before);
+  const v = await call("POST", "/api/auth/phone-number/verify", { phoneNumber: "+16305550188", code: "123456" });
+  assert.equal(v.status, 400);
+  assert.equal(v.json.code, "INVALID_OTP");
+  assert.equal((await call("POST", "/api/auth/phone-number/send-otp", { phoneNumber: "630-555-0101" })).status, 400, "E.164 only");
+});
+
+test("sign in with a texted code, then trade the session for a JWT", async () => {
+  const session = await signIn(jane);
+  assert.match(texter.last(jane)!, /is your Along the Fox sign-in code/);
+  const t = await call("GET", "/api/auth/token", undefined, session);
+  assert.equal(t.status, 200, JSON.stringify(t.json));
+  const claims = await verifyJWT(t.json.token);
+  assert.equal(claims.iss, base);
+  assert.equal(claims.aud, base);
+  assert.equal(claims.phone, jane);
+  assert.equal(claims.phone_verified, true);
+  assert.equal(claims.email, "jane@example.com");
+  assert.deepEqual(claims.teams, []);
+  assert.ok(claims.exp - claims.iat <= 15 * 60);
+  const me = await call("GET", "/api/auth/get-session", undefined, session);
+  assert.equal(me.json.user.phoneNumber, jane);
+  assert.equal((await call("GET", "/api/auth/token", undefined, "not-a-session")).status, 401);
+});
+
+test("wrong guesses burn the code", async () => {
+  await call("POST", "/api/auth/phone-number/send-otp", { phoneNumber: ola });
+  const code = texter.codeFor(ola)!;
+  const wrong = code === "000000" ? "111111" : "000000";
+  for (let i = 0; i < 3; i++) {
+    const r = await call("POST", "/api/auth/phone-number/verify", { phoneNumber: ola, code: wrong });
+    assert.ok(r.status === 400 || r.status === 403, `wrong code ${i}: ${r.status}`);
+  }
+  const r = await call("POST", "/api/auth/phone-number/verify", { phoneNumber: ola, code });
+  assert.notEqual(r.status, 200, "the right code after 3 misses");
+});
+
+test("texts per phone per hour are capped", async () => {
+  // jane: 1 code so far, ola: 1. The cap is 3 an hour.
+  await call("POST", "/api/auth/phone-number/send-otp", { phoneNumber: ola });
+  await call("POST", "/api/auth/phone-number/send-otp", { phoneNumber: ola });
+  const n = texter.sent.filter((s) => s.to === ola).length;
+  await call("POST", "/api/auth/phone-number/send-otp", { phoneNumber: ola });
+  assert.equal(texter.sent.filter((s) => s.to === ola).length, n, "4th text in an hour not sent");
+  assert.equal(n, 3);
+});
+
+test("the App Review phone signs in with its fixed code and is never texted", async () => {
+  await call("POST", "/internal/users", { phone: "+18475550199", name: "Alex Sample" }, keys.rehoboth);
+  const before = texter.sent.length;
+  await call("POST", "/api/auth/phone-number/send-otp", { phoneNumber: "+18475550199" });
+  assert.equal(texter.sent.length, before);
+  const v = await call("POST", "/api/auth/phone-number/verify", { phoneNumber: "+18475550199", code: "246810" });
+  assert.equal(v.status, 200, JSON.stringify(v.json));
+});
+
+test("teams ride in the token", async () => {
+  const t = await call("POST", "/internal/teams", { slug: "along-the-fox", name: "Along the Fox" }, keys.rea);
+  assert.equal(t.status, 201);
+  const again = await call("POST", "/internal/teams", { slug: "along-the-fox", name: "x" }, keys.rea);
+  assert.equal(again.json.team.id, t.json.team.id);
+  const jane1 = (await call("GET", `/internal/users?phone=${encodeURIComponent(jane)}`, undefined, keys.rea)).json.user;
+  assert.equal((await call("PUT", `/internal/teams/${t.json.team.id}/members/${jane1.id}`, { role: "boss" }, keys.rea)).status, 400);
+  assert.equal((await call("PUT", `/internal/teams/${t.json.team.id}/members/${jane1.id}`, { role: "owner" }, keys.rea)).status, 200);
+  const session = await signIn(jane);
+  const claims = await verifyJWT((await call("GET", "/api/auth/token", undefined, session)).json.token);
+  assert.deepEqual(claims.teams, [{ id: t.json.team.id, slug: "along-the-fox", role: "owner" }]);
+  await call("PUT", `/internal/teams/${t.json.team.id}/members/${jane1.id}`, { role: "agent" }, keys.rea);
+  const claims2 = await verifyJWT((await call("GET", "/api/auth/token", undefined, session)).json.token);
+  assert.equal(claims2.teams[0].role, "agent");
+  const list = await call("GET", "/internal/teams/along-the-fox", undefined, keys.rea);
+  assert.equal(list.json.members.length, 1);
+  assert.equal((await call("DELETE", `/internal/teams/${t.json.team.id}/members/${jane1.id}`, undefined, keys.rea)).json.removed, true);
+});
+
+test("phone changes are unique and must be verified again", async () => {
+  const jane1 = (await call("GET", `/internal/users?phone=${encodeURIComponent(jane)}`, undefined, keys.rea)).json.user;
+  assert.equal((await call("PATCH", `/internal/users/${jane1.id}`, { phone: ola }, keys.rea)).status, 409);
+  const p = await call("PATCH", `/internal/users/${jane1.id}`, { phone: "+16305550111", name: "Jane Q. Smith" }, keys.rea);
+  assert.equal(p.status, 200);
+  assert.equal(p.json.user.phone, "+16305550111");
+  assert.equal(p.json.user.phone_verified, false);
+  assert.equal(p.json.user.name, "Jane Q. Smith");
+});
+
+test("revoke signs someone out; unlinking the last app deletes them", async () => {
+  const session = await signIn("+16305550111");
+  const id = (await call("GET", `/internal/users?phone=${encodeURIComponent("+16305550111")}`, undefined, keys.rea)).json.user.id;
+  assert.equal((await call("POST", `/internal/users/${id}/revoke`, undefined, keys.rea)).status, 200);
+  assert.equal((await call("GET", "/api/auth/token", undefined, session)).status, 401);
+  assert.equal((await call("DELETE", `/internal/users/${id}/link`, undefined, keys.rea)).json.deleted, false);
+  assert.equal((await call("DELETE", `/internal/users/${id}/link`, undefined, keys.rehoboth)).json.deleted, true);
+  assert.equal((await call("GET", `/internal/users/${id}`, undefined, keys.rea)).status, 404);
+});
+
+test("people can't create accounts or teams themselves", async () => {
+  const s = await call("POST", "/api/auth/sign-up/email", { email: "x@example.com", password: "password1234", name: "X" });
+  assert.ok(s.status >= 400, `email sign-up: ${s.status}`);
+  await call("POST", "/internal/users", { phone: "+16305550120", name: "Sam" }, keys.rea);
+  const session = await signIn("+16305550120");
+  const o = await call("POST", "/api/auth/organization/create", { name: "Mine", slug: "mine" }, session);
+  assert.ok(o.status >= 400, `create team: ${o.status}`);
+});
