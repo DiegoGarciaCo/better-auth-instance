@@ -199,7 +199,7 @@ type CodeTo struct {
 // SendCode asks the service to text or email a sign-in code to a person it knows (for an app's own
 // web pages; phones use the public sign-in). Unknown people get nothing, same answer.
 func (c *Client) SendCode(ctx context.Context, to CodeTo) error {
-	return c.do(ctx, http.MethodPost, "/internal/codes", to, nil)
+	return c.do(ctx, http.MethodPost, "/codes", to, nil)
 }
 
 // VerifyCode checks a code and returns the person (their phone or email now counts as verified).
@@ -212,7 +212,7 @@ func (c *Client) VerifyCode(ctx context.Context, to CodeTo, code string) (User, 
 		CodeTo
 		Code string `json:"code"`
 	}{to, code}
-	err := c.do(ctx, http.MethodPost, "/internal/codes/verify", body, &out)
+	err := c.do(ctx, http.MethodPost, "/codes/verify", body, &out)
 	var ae *APIError
 	if errors.As(err, &ae) && ae.Status == http.StatusBadRequest {
 		return User{}, ErrBadCode

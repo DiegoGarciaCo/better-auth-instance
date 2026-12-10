@@ -74,3 +74,29 @@ func TestVerifyAndClient(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+func TestCodesThroughTheInternalAPI(t *testing.T) {
+	s := identitytest.New()
+	defer s.Close()
+	ctx := context.Background()
+	c := &identity.Client{BaseURL: s.URL, Key: identitytest.Key}
+	if _, _, err := c.EnsureUser(ctx, "+16305550908", "Nora", "nora@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SendCode(ctx, identity.CodeTo{Phone: "+16305550908"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.VerifyCode(ctx, identity.CodeTo{Phone: "+16305550908"}, "000000"); !errors.Is(err, identity.ErrBadCode) {
+		t.Fatalf("wrong code: %v", err)
+	}
+	u, err := c.VerifyCode(ctx, identity.CodeTo{Phone: "+16305550908"}, s.CodeFor("+16305550908"))
+	if err != nil || !u.PhoneVerified {
+		t.Fatalf("verify: %+v %v", u, err)
+	}
+	if err := c.SendCode(ctx, identity.CodeTo{Email: "nora@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := c.VerifyCode(ctx, identity.CodeTo{Email: "nora@example.com"}, s.CodeFor("nora@example.com")); err != nil || !u.EmailVerified {
+		t.Fatalf("email verify: %+v %v", u, err)
+	}
+}
