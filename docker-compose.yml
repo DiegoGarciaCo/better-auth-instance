@@ -1,0 +1,45 @@
+# Runs the identity service on its own (local development, or a server without the
+# realEstateAutomations stack). In production realEstateAutomations' docker-compose.yml builds this
+# repo (a checkout next to it, IDENTITY_DIR) and adds Traefik routing and backups.
+#
+#   cp .env.example .env   # fill BETTER_AUTH_SECRET and SERVICE_KEYS
+#   docker compose up --build
+services:
+  identity-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: identity
+      POSTGRES_PASSWORD: ${IDENTITY_DB_PASSWORD:?set IDENTITY_DB_PASSWORD in .env}
+      POSTGRES_DB: identity
+    ports:
+      - "127.0.0.1:5438:5432"
+    volumes:
+      - identitydata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U identity -d identity"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  identity:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      IDENTITY_DATABASE_URL: postgres://identity:${IDENTITY_DB_PASSWORD}@identity-db:5432/identity
+      IDENTITY_PORT: "3010"
+      NODE_ENV: development  # the image says production; locally codes are logged when Twilio/SES are unset
+    ports:
+      - "127.0.0.1:3010:3010"
+    depends_on:
+      identity-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3010/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  identitydata:

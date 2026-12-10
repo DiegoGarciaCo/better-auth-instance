@@ -1,4 +1,5 @@
-# Along the Fox identity (Better Auth). Built by docker-compose.yml (service `identity`).
+# Along the Fox identity (Better Auth). Built by this repo's docker-compose.yml and by
+# realEstateAutomations' (service `identity`, from a checkout of this repo).
 FROM node:22-slim
 WORKDIR /app
 COPY package.json package-lock.json ./

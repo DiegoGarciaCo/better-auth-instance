@@ -8,14 +8,20 @@ import { migrate } from "../src/migrate.js";
 import { MailRecorder } from "../src/mail.js";
 import { Recorder } from "../src/sms.js";
 
-// Runs against a throwaway database: IDENTITY_TEST_DATABASE_URL (dropped and recreated).
+// IDENTITY_TEST_ADMIN_URL is any database on a throwaway server; the tests drop and recreate
+// identity_test next to it and run there.
 const adminUrl = process.env.IDENTITY_TEST_ADMIN_URL ?? "postgres://postgres@localhost:5434/postgres?host=/tmp";
 const dbName = "identity_test";
+const testUrl = (() => {
+  const u = new URL(adminUrl);
+  u.pathname = `/${dbName}`;
+  return u.toString();
+})();
 const base = "http://identity.test";
 const keys = { rea: "rea-key-000000000000000000000000", rehoboth: "rehoboth-key-00000000000000000000" };
 
 const env: Env = {
-  databaseUrl: adminUrl.replace("/postgres?", `/${dbName}?`),
+  databaseUrl: testUrl,
   secret: "x".repeat(40),
   baseUrl: base,
   port: 0,

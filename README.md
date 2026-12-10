@@ -1,5 +1,7 @@
 # Identity: one sign-in for the real estate apps
 
+This repo was split out of realEstateAutomations' `identity/` folder (history kept) on 2026-12-10.
+
 Better Auth (Node, Hono) with its own Postgres. Used by realEstateAutomations (team), the agent
 app (RealorApp), Rehoboth (realtorTeamApp) and Plumbline (investorApp). Selah and Amgi keep their
 own sign-in on purpose (different people, different apps).
@@ -20,7 +22,8 @@ Plumbline roles). Those stay in each app's database.
    Claims: `sub` (identity id), `name`, `phone`, `phone_verified`, `email`, `email_verified`,
    `teams: [{id, slug, role}]`.
 4. Or by email: `POST /api/auth/email-otp/send-verification-otp {email, type:"sign-in"}` and
-   `POST /api/auth/sign-in/email-otp {email, otp}` (only emails an app stored; `MAIL_FROM` + SES SMTP).
+   `POST /api/auth/sign-in/email-otp {email, otp}` (only emails an app stored; `MAIL_FROM` + SES SMTP,
+   set up as in [docs/EMAIL.md](docs/EMAIL.md)).
 5. Passkeys (Face ID): someone signed in adds one (`GET /api/auth/passkey/generate-register-options`,
    `POST /api/auth/passkey/verify-registration`), then signs in with nothing to type
    (`generate-authenticate-options` → `verify-authentication`). The challenge rides in a signed cookie.
@@ -66,10 +69,29 @@ verified phone), and create identities when the app invites someone.
 ## Run
 
 ```bash
-npm ci
-IDENTITY_DATABASE_URL=postgres://… BETTER_AUTH_SECRET=$(openssl rand -hex 24) \
-  BETTER_AUTH_URL=http://localhost:3010 SERVICE_KEYS=rea:$(openssl rand -hex 24) npm start
-IDENTITY_TEST_ADMIN_URL=postgres://postgres@localhost/postgres npm test   # throwaway DB identity_test
+cp .env.example .env            # BETTER_AUTH_SECRET=$(openssl rand -hex 24), SERVICE_KEYS
+docker compose up --build       # service on 127.0.0.1:3010, its Postgres on 127.0.0.1:5438
 ```
 
-Tables are created on start (Better Auth's additive migration + `src/db.ts`).
+Or without Docker, against any Postgres:
+
+```bash
+npm ci
+npm start                       # reads .env; IDENTITY_DATABASE_URL must point at an existing database
+IDENTITY_TEST_ADMIN_URL=postgres://postgres@localhost/postgres npm test   # throwaway DB identity_test
+npm run typecheck
+(cd go && go test ./...)
+```
+
+Tables are created on start (Better Auth's additive migration + `src/db.ts`). Without Twilio or SES,
+codes are logged in development and refused in production (`APP_ENV=production` or `NODE_ENV=production`).
+
+## Deploy
+
+Production runs inside the realEstateAutomations stack on the home server: its `docker-compose.yml`
+builds this repo from a checkout next to it (`IDENTITY_DIR`, default `../better-auth-instance`; its
+`deploy.sh` clones it), keeps the database in a volume there, routes only the public paths through
+Traefik on `ID_DOMAIN`, backs the database up daily, and fills the settings from its `.env`
+(`IDENTITY_*`). To ship a change here: merge to `main`, then on the server
+`git -C ../better-auth-instance pull && docker compose up -d --build identity` from the
+realEstateAutomations folder (or `./deploy.sh update`).
