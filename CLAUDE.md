@@ -20,6 +20,7 @@ Rehoboth (realtorTeamApp) and Plumbline (investorApp). Split out of realEstateAu
 
 - Unknown phones and emails never get a code or an account: apps create people through `/internal/users`.
 - Texts and emails share `sms_log`'s hourly cap per address (`CODES_PER_HOUR`).
+- Code emails and texts carry the newest `app_link.brand` an app set for the person (else `APP_NAME`).
 - Production (`APP_ENV` or `NODE_ENV` = production) refuses logged codes and `DEV_SIGNIN_CODE`.
 - Only `/api/auth/*`, `/healthz` and `/.well-known/apple-app-site-association` are public (Traefik rule lives in
   realEstateAutomations' docker-compose.yml). `/internal/*` must never be routed publicly.

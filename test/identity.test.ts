@@ -280,6 +280,38 @@ test("sign in with an emailed code; unknown and placeholder emails get nothing",
   assert.equal(mail.sent.length, before, "placeholder addresses never get mail");
 });
 
+test("an app's brand names the sign-in email and text (newest brand wins, '' clears it)", async () => {
+  const phone = "+16305550150";
+  const u = await call("POST", "/internal/users", { phone, name: "Rosa Diaz", email: "rosa@example.com", brand: "Lopez <b>Home</b>\nGroup" }, keys.rehoboth);
+  assert.equal(u.status, 201);
+  await call("POST", "/api/auth/email-otp/send-verification-otp", { email: "rosa@example.com", type: "sign-in" });
+  const m = mail.sent.at(-1)!;
+  assert.match(m.subject, /^\d{6} is your Lopez b Home \/b Group sign-in code$/);
+  assert.ok(!m.subject.includes("<") && !m.subject.includes("\n"), "brand cleaned: " + m.subject);
+  assert.equal(m.fromName, m.subject.replace(/^\d{6} is your (.*) sign-in code$/, "$1"));
+  assert.match(m.text, /Sent for Lopez .* by Along the Fox\./);
+  assert.ok(!m.html.includes("<b>"), "no markup from the brand");
+
+  // A plain brand, set later with PATCH; texts use it too.
+  await call("PATCH", `/internal/users/${u.json.user.id}`, { brand: "Lopez Home Group" }, keys.rehoboth);
+  await call("POST", "/api/auth/phone-number/send-otp", { phoneNumber: phone });
+  assert.match(texter.sent.at(-1)!.body, /is your Lopez Home Group sign-in code/);
+
+  // Another app's newer brand wins; clearing it falls back to the first app's.
+  await call("POST", "/internal/users", { phone, brand: "Fox Team" }, keys.rea);
+  await call("POST", "/api/auth/email-otp/send-verification-otp", { email: "rosa@example.com", type: "sign-in" });
+  assert.match(mail.sent.at(-1)!.subject, /is your Fox Team sign-in code/);
+  await call("PATCH", `/internal/users/${u.json.user.id}`, { brand: "" }, keys.rea);
+  await call("POST", "/api/auth/email-otp/send-verification-otp", { email: "rosa@example.com", type: "sign-in" });
+  assert.match(mail.sent.at(-1)!.subject, /is your Lopez Home Group sign-in code/);
+
+  // Leaving brand out keeps it.
+  await call("PATCH", `/internal/users/${u.json.user.id}`, { name: "Rosa M. Diaz" }, keys.rehoboth);
+  await call("POST", "/api/auth/email-otp/send-verification-otp", { email: "rosa@example.com", type: "sign-in" });
+  assert.match(mail.sent.at(-1)!.subject, /is your Lopez Home Group sign-in code/);
+  assert.equal(mail.sent.at(-1)!.fromName, "Lopez Home Group");
+});
+
 test("an app's own web page sends and checks codes through the internal API", async () => {
   const u = await call("POST", "/internal/users", { phone: "+16305550140", name: "Web Person", email: "web@example.com" }, keys.rehoboth);
   assert.equal((await call("POST", "/internal/codes", { phone: "+16305550140" })).status, 401, "needs an app key");

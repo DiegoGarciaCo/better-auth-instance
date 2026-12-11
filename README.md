@@ -41,15 +41,20 @@ send/verify. App Review: `REVIEW_PHONES` + `REVIEW_CODE` (fixed code, nothing te
 
 | Route | What |
 |---|---|
-| `POST /internal/users {phone, name, email?}` | create or find by phone; links the calling app |
+| `POST /internal/users {phone, name, email?, brand?}` | create or find by phone; links the calling app |
 | `GET /internal/users?phone=` / `GET /internal/users/{id}` | look up (with teams and linked apps) |
-| `PATCH /internal/users/{id} {name?, phone?, email?}` | keep current; a new phone must be verified again |
+| `PATCH /internal/users/{id} {name?, phone?, email?, brand?}` | keep current; a new phone must be verified again |
 | `POST /internal/users/{id}/revoke` | sign out everywhere |
 | `DELETE /internal/users/{id}/link` | this app drops the person; deleted when no app is left |
 | `POST /internal/codes {phone or email}` | text/email a code to someone an app created (an app's own web page) |
 | `POST /internal/codes/verify {phone or email, code}` | check it: returns the person (now verified), no session |
 | `POST /internal/teams {slug, name}`, `GET /internal/teams/{id or slug}` | teams |
 | `PUT/DELETE /internal/teams/{id}/members/{userId} {role}` | membership |
+
+`brand` is the name the calling app shows this person (in Rehoboth, their agent's business). Sign-in emails
+and texts use the newest brand any app set ("Your Lopez Home Group sign-in code", sender name "Lopez Home
+Group", "Sent for Lopez Home Group by Along the Fox" in small print); `""` clears it, leaving it out keeps it,
+and with none the service's `APP_NAME` is used. One line, ≤ 60 characters, `<` and `>` removed.
 
 Keys: `SERVICE_KEYS=rea:…,agent:…,rehoboth:…,plumbline:…` (deploy.sh generates `IDENTITY_KEY_*`).
 Inside Docker the apps reach the service at `http://identity:3010` (network `apps-edge` / `rea-web`);

@@ -2,7 +2,8 @@
 import nodemailer from "nodemailer";
 
 export interface Mailer {
-  send(to: string, subject: string, text: string, html: string): Promise<void>;
+  /** fromName replaces the sender's display name (the address stays MAIL_FROM's). */
+  send(to: string, subject: string, text: string, html: string, fromName?: string): Promise<void>;
 }
 
 export class SMTPMailer implements Mailer {
@@ -15,8 +16,13 @@ export class SMTPMailer implements Mailer {
       auth: user ? { user, pass } : undefined,
     });
   }
-  async send(to: string, subject: string, text: string, html: string): Promise<void> {
-    await this.t.sendMail({ from: this.from, to, subject, text, html });
+  async send(to: string, subject: string, text: string, html: string, fromName?: string): Promise<void> {
+    let from: string | { name: string; address: string } = this.from;
+    if (fromName) {
+      const address = this.from.match(/<([^>]+)>/)?.[1] ?? this.from;
+      from = { name: fromName, address };
+    }
+    await this.t.sendMail({ from, to, subject, text, html });
   }
 }
 
@@ -36,9 +42,9 @@ export class NoMailer implements Mailer {
 
 /** Tests: keeps every email. */
 export class MailRecorder implements Mailer {
-  sent: { to: string; subject: string; text: string }[] = [];
-  async send(to: string, subject: string, text: string): Promise<void> {
-    this.sent.push({ to, subject, text });
+  sent: { to: string; subject: string; text: string; html: string; fromName?: string }[] = [];
+  async send(to: string, subject: string, text: string, html: string, fromName?: string): Promise<void> {
+    this.sent.push({ to, subject, text, html, fromName });
   }
   codeFor(to: string): string | undefined {
     const m = [...this.sent].reverse().find((e) => e.to === to);
@@ -51,16 +57,23 @@ export class MailRecorder implements Mailer {
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
-/** The sign-in code email, plain and simple (Along the Fox colors). */
-export function codeEmail(appName: string, code: string) {
-  const subject = `${code} is your ${appName} sign-in code`;
-  const text = `${code} is your ${appName} sign-in code. It works for 10 minutes.\n\nIf you didn't ask for it, ignore this email: nobody can sign in without the code.`;
+/**
+ * The sign-in code email, plain and simple. With a brand (an agent's business in Rehoboth) the
+ * email is theirs: their name in the subject and sender, the app named only in small print.
+ */
+export function codeEmail(appName: string, code: string, brand = "") {
+  const shown = brand || appName;
+  const subject = `${code} is your ${shown} sign-in code`;
+  const via = brand && brand !== appName ? `\n\nSent for ${brand} by ${appName}.` : "";
+  const text = `${code} is your ${shown} sign-in code. It works for 10 minutes.\n\nIf you didn't ask for it, ignore this email: nobody can sign in without the code.${via}`;
   const html = `<!doctype html><html><body style="margin:0;background:#FBF7EF;font-family:-apple-system,Segoe UI,Inter,Arial,sans-serif;color:#23211F">
 <div style="max-width:440px;margin:0 auto;padding:32px 24px">
-<p style="font-size:15px;margin:0 0 16px">Your ${esc(appName)} sign-in code:</p>
+<p style="font-size:15px;margin:0 0 16px">Your ${esc(shown)} sign-in code:</p>
 <p style="font-size:34px;letter-spacing:6px;font-weight:700;color:#1F2F4A;margin:0 0 16px">${esc(code)}</p>
 <p style="font-size:14px;margin:0 0 8px">It works for 10 minutes.</p>
-<p style="font-size:13px;color:#6b6457;margin:0">If you didn't ask for it, ignore this email: nobody can sign in without the code.</p>
+<p style="font-size:13px;color:#6b6457;margin:0">If you didn't ask for it, ignore this email: nobody can sign in without the code.</p>${
+    via ? `\n<p style="font-size:12px;color:#8a8273;margin:16px 0 0">Sent for ${esc(brand)} by ${esc(appName)}.</p>` : ""
+  }
 </div></body></html>`;
-  return { subject, text, html };
+  return { subject, text, html, fromName: brand || undefined };
 }

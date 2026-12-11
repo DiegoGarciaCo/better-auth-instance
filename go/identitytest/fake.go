@@ -28,6 +28,7 @@ type user struct {
 	EmailVerified bool
 	CreatedAt     time.Time
 	Apps          map[string]bool
+	Brand         string // the newest brand an app set (sign-in emails and texts use it)
 }
 
 type member struct{ team, user, role string }
@@ -109,6 +110,18 @@ func (s *Server) CodeFor(target string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.codes[strings.ToLower(target)]
+}
+
+// Brand is the brand an app set for a phone's person ("" = none, or nobody has the phone).
+func (s *Server) Brand(phone string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, u := range s.users {
+		if u.Phone == phone {
+			return u.Brand
+		}
+	}
+	return ""
 }
 
 // UserIDByEmail returns the id for an email ("" when nobody has it).
@@ -339,6 +352,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			if e, ok := body["email"].(string); ok {
 				u.Email = e
+			}
+			if b, ok := body["brand"].(string); ok {
+				u.Brand = b
 			}
 			write(w, 200, map[string]any{"user": s.userJSON(u)})
 		case len(parts) == 3 && parts[2] == "revoke":
