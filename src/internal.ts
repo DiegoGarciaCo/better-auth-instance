@@ -2,6 +2,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import type { Pool } from "pg";
 import { placeholderDomain, placeholderEmail, teamRoles, teamsOf, type Auth } from "./auth.js";
+import { cleanBrand } from "./db.js";
 import type { Env } from "./env.js";
 import type { Mailer } from "./mail.js";
 import { e164 } from "./sms.js";
@@ -64,18 +65,28 @@ export function internalRoutes(env: Env, pool: Pool, auth: Auth, _mailer?: Maile
   const findUser = async (id: string) =>
     (await pool.query<UserRow>(`SELECT ${userCols} FROM "user" WHERE id = $1`, [id])).rows[0];
 
-  const link = (userId: string, app: string) =>
-    pool.query(`INSERT INTO app_link ("userId", app) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [userId, app]);
+  // brand: undefined leaves it, "" clears it.
+  const link = (userId: string, app: string, brand?: string) =>
+    brand === undefined
+      ? pool.query(`INSERT INTO app_link ("userId", app) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [userId, app])
+      : pool.query(
+          `INSERT INTO app_link ("userId", app, brand, brand_at) VALUES ($1, $2, $3, now())
+           ON CONFLICT ("userId", app) DO UPDATE SET brand = EXCLUDED.brand,
+             brand_at = CASE WHEN app_link.brand = EXCLUDED.brand THEN app_link.brand_at ELSE now() END`,
+          [userId, app, brand],
+        );
+  const brandOf = (b: unknown) => (b === undefined ? undefined : cleanBrand(b));
 
   // Create (or find) a person by phone and link them to the calling app.
   r.post("/users", async (c) => {
-    const body = await c.req.json<{ phone?: string; name?: string; email?: string }>().catch(() => ({}) as Record<string, string>);
+    const body = await c.req.json<{ phone?: string; name?: string; email?: string; brand?: string }>().catch(() => ({}) as Record<string, string>);
     const phone = e164(body.phone ?? "");
     if (!phone) return c.json({ error: "a mobile number is required" }, 400);
     const name = (body.name ?? "").trim().slice(0, 120);
+    const brand = brandOf(body.brand);
     const existing = (await pool.query<UserRow>(`SELECT ${userCols} FROM "user" WHERE "phoneNumber" = $1`, [phone])).rows[0];
     if (existing) {
-      await link(existing.id, c.get("app"));
+      await link(existing.id, c.get("app"), brand);
       return c.json({ user: userJSON(existing), created: false });
     }
     let email = placeholderEmail(phone);
@@ -97,11 +108,11 @@ export function internalRoutes(env: Env, pool: Pool, auth: Auth, _mailer?: Maile
       // Two apps inviting the same phone at once: the unique index picks one; answer with it.
       const again = (await pool.query<UserRow>(`SELECT ${userCols} FROM "user" WHERE "phoneNumber" = $1`, [phone])).rows[0];
       if (!again) throw e;
-      await link(again.id, c.get("app"));
+      await link(again.id, c.get("app"), brand);
       return c.json({ user: userJSON(again), created: false });
     }
     const u = await findUser(created.id);
-    await link(u.id, c.get("app"));
+    await link(u.id, c.get("app"), brand);
     return c.json({ user: userJSON(u), created: true }, 201);
   });
 
@@ -125,7 +136,7 @@ export function internalRoutes(env: Env, pool: Pool, auth: Auth, _mailer?: Maile
   r.patch("/users/:id", async (c) => {
     const u = await findUser(c.req.param("id"));
     if (!u) return c.json({ error: "not found" }, 404);
-    const body = await c.req.json<{ phone?: string; name?: string; email?: string | null }>().catch(() => ({}) as Record<string, string>);
+    const body = await c.req.json<{ phone?: string; name?: string; email?: string | null; brand?: string }>().catch(() => ({}) as Record<string, string>);
     const sets: string[] = [];
     const args: unknown[] = [];
     const set = (col: string, v: unknown) => {
@@ -157,6 +168,7 @@ export function internalRoutes(env: Env, pool: Pool, auth: Auth, _mailer?: Maile
       args.push(u.id);
       await pool.query(`UPDATE "user" SET ${sets.join(", ")}, "updatedAt" = now() WHERE id = $${args.length}`, args);
     }
+    if (body.brand !== undefined) await link(u.id, c.get("app"), brandOf(body.brand));
     return c.json({ user: userJSON(await findUser(u.id)) });
   });
 

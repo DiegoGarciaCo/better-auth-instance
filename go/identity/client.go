@@ -125,11 +125,13 @@ func (c *Client) UserByPhone(ctx context.Context, phone string) (User, error) {
 	return out.User, err
 }
 
-// UserPatch changes what's set; Email "" clears it.
+// UserPatch changes what's set; Email "" clears it. Brand is the name this app shows the person
+// (an agent's business): their sign-in emails and texts use it; "" clears it.
 type UserPatch struct {
 	Name  *string `json:"name,omitempty"`
 	Phone *string `json:"phone,omitempty"`
 	Email *string `json:"email,omitempty"`
+	Brand *string `json:"brand,omitempty"`
 }
 
 // UpdateUser keeps name, phone or email current (a new phone must be verified again).

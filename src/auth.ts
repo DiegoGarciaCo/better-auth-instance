@@ -5,6 +5,7 @@ import { bearer, emailOTP, jwt, organization, phoneNumber } from "better-auth/pl
 import { createAccessControl } from "better-auth/plugins/access";
 import { adminAc, defaultStatements, memberAc, ownerAc } from "better-auth/plugins/organization/access";
 import type { Pool } from "pg";
+import { brandFor } from "./db.js";
 import type { Env } from "./env.js";
 import { codeEmail, type Mailer } from "./mail.js";
 import type { Texter } from "./sms.js";
@@ -179,7 +180,8 @@ export function createAuth(env: Env, pool: Pool, texter: Texter, mailer: Mailer)
             console.log(`sign-in code not sent: …${phone.slice(-4)} hit the hourly limit`);
             return;
           }
-          await texter.send(phone, `${code} is your ${env.appName} sign-in code. Don't share it with anyone.`);
+          const brand = (await brandFor(pool, { phone })) || env.appName;
+          await texter.send(phone, `${code} is your ${brand} sign-in code. Don't share it with anyone.`);
         },
       }),
 
@@ -199,8 +201,8 @@ export function createAuth(env: Env, pool: Pool, texter: Texter, mailer: Mailer)
             console.log("sign-in email not sent: hourly limit");
             return;
           }
-          const m = codeEmail(env.appName, otp);
-          await mailer.send(email, m.subject, m.text, m.html);
+          const m = codeEmail(env.appName, otp, await brandFor(pool, { email }));
+          await mailer.send(email, m.subject, m.text, m.html, m.fromName);
         },
       }),
 
